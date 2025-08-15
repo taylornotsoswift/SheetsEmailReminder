@@ -1,0 +1,143 @@
+/***** CONFIG *****/
+// Map each sheet tab name to its email recipient
+const RECIPIENTS_BY_SHEET = {
+  "Sheet1": "person1@example.com",  // <-- change
+  "Sheet2": "person2@example.com",  // <-- change
+  "Leads":  "sales@example.com"     // <-- example
+};
+
+const CHECK_HOUR = 9; // hour of day to run daily check (0–23)
+
+// Intervals (days) from the previous email to the next one:
+const INTERVALS = {
+  "Email 1→Email 2": 7,
+  "Email 2→Email 3": 7,
+  "Email 3→Email 4": 7
+};
+
+// Email subjects for the NEXT step
+const SUBJECTS = {
+  "Email 2": "Send second followup email",
+  "Email 3": "Send third followup email",
+  "Email 4": "Send fourth followup email"
+};
+/******************/
+
+function createDailyTrigger() {
+  ScriptApp.newTrigger("checkFollowupsAllSheets")
+    .timeBased()
+    .atHour(CHECK_HOUR)
+    .everyDays(1)
+    .create();
+}
+
+function checkFollowupsAllSheets() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheets = ss.getSheets();
+
+  sheets.forEach(sh => {
+    const sheetName = sh.getName();
+    const recipient = RECIPIENTS_BY_SHEET[sheetName];
+    if (!recipient) return; // skip tabs without a configured recipient
+    checkFollowupsOnSheet(sh, sheetName, recipient);
+  });
+}
+
+function checkFollowupsOnSheet(sh, sheetName, recipient) {
+  const lastRow = sh.getLastRow();
+  const lastCol = sh.getLastColumn();
+  if (lastRow < 2) return; // no data
+
+  const headers = sh.getRange(1, 1, 1, lastCol).getValues()[0];
+  const idx = {
+    email1: headers.indexOf("Email 1"),
+    email2: headers.indexOf("Email 2"),
+    email3: headers.indexOf("Email 3"),
+    email4: headers.indexOf("Email 4"),
+  };
+  for (const [k, v] of Object.entries(idx)) {
+    if (v === -1) throw new Error(`Missing header: ${headerLabelFromKey(k)} in sheet "${sheetName}"`);
+  }
+
+  const data = sh.getRange(2, 1, lastRow - 1, lastCol).getValues();
+  const props = PropertiesService.getDocumentProperties();
+  const today = toStartOfDay(new Date());
+
+  data.forEach((row, i) => {
+    const rowNum = i + 2;
+
+    // Sequence: (prevCol, nextCol, label, nextLabel)
+    const sequence = [
+      { prev: idx.email1, next: idx.email2, label: "Email 1→Email 2", nextLabel: "Email 2" },
+      { prev: idx.email2, next: idx.email3, label: "Email 2→Email 3", nextLabel: "Email 3" },
+      { prev: idx.email3, next: idx.email4, label: "Email 3→Email 4", nextLabel: "Email 4" }
+    ];
+
+    for (const step of sequence) {
+      const prevDateRaw = row[step.prev];
+      const nextCellVal = row[step.next];
+      if (!prevDateRaw || nextCellVal) continue; // requires prev date + next blank
+
+      const intervalDays = INTERVALS[step.label] ?? 7;
+      const dueDate = addDays(toStartOfDay(asDate(prevDateRaw)), intervalDays);
+
+      if (today >= dueDate) {
+        const nameFromColA = String(row[0] || "").trim(); // column A value
+        const baseSubject = SUBJECTS[step.nextLabel] || `Reminder: ${step.nextLabel} is due`;
+        const subject = nameFromColA ? `${baseSubject} - ${nameFromColA}` : baseSubject;
+
+        const idKey = `reminder_sent_${sheetName}_row${rowNum}_${step.nextLabel}`;
+        const alreadySentForToday = props.getProperty(idKey) === dateKey(today);
+
+        if (!alreadySentForToday) {
+          const bodyLines = [
+            nameFromColA ? `Record: ${nameFromColA}` : null,
+            `Sheet: ${sheetName}`,
+            `Row: ${rowNum}`,
+            `Previous email date (${step.label.split("→")[0]}): ${formatDate(prevDateRaw)}`,
+            `Due date for ${step.nextLabel}: ${formatDate(dueDate)}`,
+            ``,
+            `Action: Send ${step.nextLabel} and enter the sent date in the "${step.nextLabel}" cell.`
+          ].filter(Boolean);
+
+          MailApp.sendEmail({
+            to: recipient,
+            subject,
+            body: bodyLines.join("\n")
+          });
+
+          // Mark sent for today to avoid duplicates
+          props.setProperty(idKey, dateKey(today));
+        }
+      }
+    }
+  });
+}
+
+/***** helpers *****/
+function headerLabelFromKey(k) {
+  const n = k.replace("email", "").trim();
+  return `Email ${n}`;
+}
+function asDate(v) {
+  if (v instanceof Date) return v;
+  const d = new Date(v);
+  if (isNaN(d)) throw new Error(`Invalid date value: ${v}`);
+  return d;
+}
+function toStartOfDay(d) {
+  const x = new Date(d);
+  x.setHours(0,0,0,0);
+  return x;
+}
+function addDays(d, n) {
+  const x = new Date(d);
+  x.setDate(x.getDate() + n);
+  return x;
+}
+function dateKey(d) {
+  return Utilities.formatDate(d, Session.getScriptTimeZone(), "yyyy-MM-dd");
+}
+function formatDate(d) {
+  return Utilities.formatDate(asDate(d), Session.getScriptTimeZone(), "MMM d, yyyy");
+}
